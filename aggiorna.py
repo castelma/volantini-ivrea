@@ -93,8 +93,9 @@ NOTE_A_MANO = {
 
 # Volantini che non sono "il" volantino del negozio: stanno sotto, in grigio.
 # «Scegli tu» della Coop: solo percentuali su intere marche, nessun prezzo da mettere in tabella.
+# «Wow - 1 appuntamento» della Coop (dicembre 2026): buoni sconto da ritagliare, nessun prezzo.
 PAROLE_CATALOGO = ("premio", "perché conviene", "catalogo", "ceste", "speciale", "punti",
-                   "addobb", "giocattol", "vini", "payback", "scegli tu")
+                   "addobb", "giocattol", "vini", "payback", "scegli tu", "appuntamento")
 
 
 class NonLetto(Exception):
@@ -239,14 +240,14 @@ MESI = {m: i + 1 for i, m in enumerate(
 
 
 def pagine_con_date(percorso_pdf):
-    """Cerca nelle pagine «Prezzi validi dal 5 al 18 novembre» e «DAL 5 ALL'11 NOVEMBRE»."""
+    """Cerca nelle pagine «Prezzi validi dal 5 al 18 novembre», «DAL 5 ALL'11 NOVEMBRE» e «DALL'1 AL 24 DICEMBRE» (anche senza spazi)."""
     uscita = subprocess.run(["pdftotext", "-raw", str(percorso_pdf), "-"],
                             capture_output=True, timeout=180)
     if uscita.returncode != 0:
         return {}
     finestre = {}
     schema = re.compile(
-        r"dal\s+(\d{1,2})(?:\s+([a-zà-ù]+))?\s+all?['’\s]\s*(\d{1,2})\s+([a-zà-ù]+)", re.I)
+        r"dal(?:l['’]|\s)\s*(\d{1,2})(?:\s*([a-zà-ù]+))?\s*all?['’\s]?\s*(\d{1,2})\s*([a-zà-ù]+)", re.I)
     for numero, pagina in enumerate(uscita.stdout.decode("utf-8", "replace").split("\f"), start=1):
         for gi, mi, gf, mf in schema.findall(pagina):
             mese_fine = MESI.get(mf.lower())
@@ -727,11 +728,18 @@ def aggiungi_prodotti(negozio, volantini, precedenti, oggi):
             if not volantino.get("prodotti"):
                 raise NonLetto("nessun prodotto trovato")
         except Exception as errore:  # un volantino rotto non deve fermare gli altri
-            errori.append(f"{negozio['nome']}, {volantino['titolo']}: {errore}")
             vecchio = vecchi.get(volantino["chiave"], {})
             volantino["prodotti"] = vecchio.get("prodotti", [])
             volantino["pagine"] = vecchio.get("pagine", {})
             volantino["prodotti_vecchi"] = True
+            if negozio["lettore"] == "carrefour" and "HTTP Error 403" in str(errore):
+                # Dal 25/11/2026 Carrefour non lascia leggere ai programmi l'elenco dei prodotti
+                # (Cloudflare «Attention Required», 403 anche dal Mac). Il blocco non si aggira: il volantino
+                # resta sulla pagina da sfogliare, senza prodotti, e il giro non va in rosso per questo.
+                print("AVVISO", f"{negozio['nome']}, {volantino['titolo']}: elenco dei prodotti bloccato (403)",
+                      file=sys.stderr)
+                continue
+            errori.append(f"{negozio['nome']}, {volantino['titolo']}: {errore}")
     return errori
 
 
