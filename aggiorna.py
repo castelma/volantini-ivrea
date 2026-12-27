@@ -102,6 +102,10 @@ class NonLetto(Exception):
     pass
 
 
+class Bloccato(NonLetto):
+    """Il sito non lascia leggere ai programmi: non si aggira, si dice sulla pagina."""
+
+
 def scarica(url, timeout=40):
     richiesta = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "it-IT,it;q=0.9"})
     ultimo = None
@@ -211,7 +215,12 @@ def leggi_conad(negozio, oggi):
 # --- Carrefour: il menu dei volantini nella pagina del punto vendita
 
 def leggi_carrefour(negozio, oggi):
-    pagina = testo(negozio["url"])
+    try:
+        pagina = testo(negozio["url"])
+    except NonLetto as errore:
+        if "HTTP Error 403" in str(errore):  # dal 16/12/2026 anche la pagina del negozio, non solo l'elenco dei prodotti
+            raise Bloccato(str(errore)) from errore
+        raise
     risultato = {}
     for trovato in re.finditer(r'href="(/volantino/[^"]+/\d+)"[^>]*>(.*?)</a>', pagina, re.S):
         scritto = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", trovato.group(2)))).strip()
@@ -240,14 +249,15 @@ MESI = {m: i + 1 for i, m in enumerate(
 
 
 def pagine_con_date(percorso_pdf):
-    """Cerca nelle pagine «Prezzi validi dal 5 al 18 novembre», «DAL 5 ALL'11 NOVEMBRE» e «DALL'1 AL 24 DICEMBRE» (anche senza spazi)."""
+    """Cerca nelle pagine «Prezzi validi dal 5 al 18 novembre», «DAL 5 ALL'11 NOVEMBRE» e «DALL'1 AL 24 DICEMBRE»,
+    «dal 21 dicembre 2026 al 6 gennaio 2027», anche senza spazi né apostrofo («Dall17al31dicembre2026»)."""
     uscita = subprocess.run(["pdftotext", "-raw", str(percorso_pdf), "-"],
                             capture_output=True, timeout=180)
     if uscita.returncode != 0:
         return {}
     finestre = {}
     schema = re.compile(
-        r"dal(?:l['’]|\s)\s*(\d{1,2})(?:\s*([a-zà-ù]+))?\s*all?['’\s]?\s*(\d{1,2})\s*([a-zà-ù]+)", re.I)
+        r"dall?['’]?\s*(\d{1,2})(?:\s*([a-zà-ù]+?)(?:\s*20\d\d)?)?\s*all?['’]?\s*(\d{1,2})\s*([a-zà-ù]+)", re.I)
     for numero, pagina in enumerate(uscita.stdout.decode("utf-8", "replace").split("\f"), start=1):
         for gi, mi, gf, mf in schema.findall(pagina):
             mese_fine = MESI.get(mf.lower())
@@ -255,6 +265,42 @@ def pagine_con_date(percorso_pdf):
             if mese_fine and mese_inizio:
                 finestre.setdefault((mese_inizio, int(gi), mese_fine, int(gf)), set()).add(numero)
     return finestre
+
+
+def leggi_volantino_coop(chiave, titolo, indirizzo, oggi):
+    """Un volantino Coop: indirizzo, PDF e date."""
+    richiesta = urllib.request.Request(indirizzo, headers={"User-Agent": UA})
+    with urllib.request.urlopen(richiesta, timeout=40) as risposta:
+        url_volantino = risposta.geturl()
+        interna = risposta.read().decode("utf-8", "replace")
+    pdf = re.search(r"https://resources\.volantinopiu\.it/flyer/[^\"' ?]+\.pdf", interna)
+    if not pdf:
+        raise NonLetto(f"Coop {chiave}: PDF non trovato")
+    with tempfile.NamedTemporaryFile(suffix=".pdf") as file_pdf:
+        file_pdf.write(scarica(pdf.group(0), timeout=180))
+        file_pdf.flush()
+        finestre = pagine_con_date(file_pdf.name)
+    if not finestre:
+        raise NonLetto(f"Coop {chiave}: date non trovate nel PDF")
+    # Le date del volantino sono quelle scritte sul maggior numero di pagine
+    principale = max(finestre, key=lambda k: len(finestre[k]))
+    dal = data_vicina(principale[1], principale[0], oggi)
+    al = data_vicina(principale[3], principale[2], oggi)
+    note = []
+    for (mese_i, giorno_i, mese_f, giorno_f), pagine in finestre.items():
+        inizio, fine = data_vicina(giorno_i, mese_i, oggi), data_vicina(giorno_f, mese_f, oggi)
+        if inizio > dal and fine >= inizio:
+            elenco = ", ".join(str(n) for n in sorted(pagine))
+            note.append({"dal": inizio.isoformat(), "al": fine.isoformat(), "testo": f"Offerte che partono dopo: pag. {elenco}"})
+    return {
+        "chiave": chiave,
+        "titolo": titolo,
+        "dal": dal.isoformat(),
+        "al": al.isoformat(),
+        "url": url_volantino,
+        "pdf": pdf.group(0),
+        "note": note,
+    }
 
 
 def leggi_coop(negozio, oggi):
@@ -270,38 +316,12 @@ def leggi_coop(negozio, oggi):
             risultato.append(json.loads(memoria.read_text("utf-8")))
             continue
         titoli = re.findall(r"<h5[^>]*>\s*([^<]+?)\s*</h5>", pagina[:trovato.start()])
-        richiesta = urllib.request.Request(trovato.group(0), headers={"User-Agent": UA})
-        with urllib.request.urlopen(richiesta, timeout=40) as risposta:
-            url_volantino = risposta.geturl()
-            interna = risposta.read().decode("utf-8", "replace")
-        pdf = re.search(r"https://resources\.volantinopiu\.it/flyer/[^\"' ?]+\.pdf", interna)
-        if not pdf:
-            raise NonLetto(f"Coop {chiave}: PDF non trovato")
-        with tempfile.NamedTemporaryFile(suffix=".pdf") as file_pdf:
-            file_pdf.write(scarica(pdf.group(0), timeout=180))
-            file_pdf.flush()
-            finestre = pagine_con_date(file_pdf.name)
-        if not finestre:
-            raise NonLetto(f"Coop {chiave}: date non trovate nel PDF")
-        # Le date del volantino sono quelle scritte sul maggior numero di pagine
-        principale = max(finestre, key=lambda k: len(finestre[k]))
-        dal = data_vicina(principale[1], principale[0], oggi)
-        al = data_vicina(principale[3], principale[2], oggi)
-        note = []
-        for (mese_i, giorno_i, mese_f, giorno_f), pagine in finestre.items():
-            inizio, fine = data_vicina(giorno_i, mese_i, oggi), data_vicina(giorno_f, mese_f, oggi)
-            if inizio > dal and fine >= inizio:
-                elenco = ", ".join(str(n) for n in sorted(pagine))
-                note.append({"dal": inizio.isoformat(), "al": fine.isoformat(), "testo": f"Offerte che partono dopo: pag. {elenco}"})
-        volantino = {
-            "chiave": chiave,
-            "titolo": titoli[-1] if titoli else "Volantino",
-            "dal": dal.isoformat(),
-            "al": al.isoformat(),
-            "url": url_volantino,
-            "pdf": pdf.group(0),
-            "note": note,
-        }
+        titolo = titoli[-1] if titoli else "Volantino"
+        try:
+            volantino = leggi_volantino_coop(chiave, titolo, trovato.group(0), oggi)
+        except Exception as errore:  # un volantino rotto non deve fermare gli altri (27/12/2026: i buoni «Wow»)
+            risultato.append({"chiave": chiave, "titolo": titolo, "non_letto": str(errore)})
+            continue
         memoria.parent.mkdir(parents=True, exist_ok=True)
         memoria.write_text(json.dumps(volantino, ensure_ascii=False), "utf-8")
         risultato.append(volantino)
@@ -775,9 +795,20 @@ def main():
             letti = LETTORI[negozio["lettore"]](negozio, oggi)
             if not letti:
                 raise NonLetto("nessun volantino trovato: forse la pagina è cambiata")
+            for rotto in [v for v in letti if "non_letto" in v]:
+                errori.append(f"{negozio['nome']}, {rotto['titolo']}: {rotto['non_letto']}")
+            letti = [v for v in letti if "non_letto" not in v]
+            if not letti:
+                raise NonLetto("nessun volantino leggibile")
             scheda["volantini"] = completa(letti, oggi)
             scheda["letto"] = adesso.isoformat(timespec="minutes")
             errori += aggiungi_prodotti(negozio, scheda["volantini"], precedenti.get(negozio["id"], {}), oggi)
+        except Bloccato:  # noto e accettato: avviso nel registro, niente giro rosso. Restano solo i volantini non scaduti.
+            print("AVVISO", f"{negozio['nome']}: il sito non si lascia leggere (403)", file=sys.stderr)
+            vecchia = precedenti.get(negozio["id"], {})
+            scheda["volantini"] = completa(vecchia.get("volantini", []), oggi)
+            scheda["letto"] = vecchia.get("letto")
+            scheda["bloccato"] = negozio["url"]
         except Exception as errore:  # un negozio rotto non deve fermare gli altri
             errori.append(f"{negozio['nome']}: {errore}")
             vecchia = precedenti.get(negozio["id"], {})
